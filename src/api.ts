@@ -1,12 +1,13 @@
 /**
  * DeepSeek「全家桶应用 API」的最小封装（TypeScript 版）。
  *
- * 五个能力（官方文档 2026-11 线）：
- *   1. 联网搜索 / 深度思考搜索（服务端工具 `deepseek_web_search`，支持图片搜索）
- *   2. 阅读链接（服务端工具 `deepseek_read_url`）
- *   3. OCR   POST /v1/tools/ocr   （multipart：file + purpose）
- *   4. ASR   POST /v1/tools/asr   （multipart：file；16bit PCM WAV 或 Ogg Opus，≤8MiB/≤120s）
- *   5. TTS   POST /v1/tools/tts   （JSON：text / voice_id / format / filter_markdown）
+ * 六个能力（官方文档 2026-12 线）：
+ *   1. 联网搜索 / 深度思考搜索（服务端工具 `deepseek_web_search`）
+ *   2. 图片搜索 POST /v1/tools/search（以文搜图 `text_to_image` / 以图搜图 `image_to_image`，支持区域裁剪与图文正文）
+ *   3. 阅读链接（服务端工具 `deepseek_read_url`）
+ *   4. OCR   POST /v1/tools/ocr   （multipart：file + purpose）
+ *   5. ASR   POST /v1/tools/asr   （multipart：file；16bit PCM WAV 或 Ogg Opus，≤8MiB/≤120s）
+ *   6. TTS   POST /v1/tools/tts   （JSON：text / voice_id / format / filter_markdown）
  *
  * 只依赖 Node 内置（fetch / FormData / Blob，需 Node ≥ 18）。
  */
@@ -43,11 +44,19 @@ function authHeaders(cfg: DsCfg, extra: Record<string, string> = {}): Record<str
   return { Authorization: `Bearer ${cfg.apiKey}`, ...extra };
 }
 
-function timeoutSignal(ms: number): AbortSignal | undefined {
+function timeoutSignal(ms: number, parent?: AbortSignal): AbortSignal | undefined {
+  let t: AbortSignal | undefined;
   try {
-    return AbortSignal.timeout(ms);
+    t = AbortSignal.timeout(ms);
   } catch {
-    return undefined;
+    t = undefined;
+  }
+  if (!parent) return t;
+  if (!t) return parent;
+  try {
+    return AbortSignal.any([t, parent]);
+  } catch {
+    return parent.aborted ? parent : t;
   }
 }
 
@@ -61,16 +70,21 @@ async function readErr(res: Response): Promise<string> {
   return body.slice(0, 600);
 }
 
-/** JSON 请求（chat/completions、tts） */
-async function postJson(cfg: DsCfg, path: string, body: unknown, opts: { timeoutMs?: number } = {}): Promise<Response> {
-  const url = `${cfg.baseUrl}${path}`;
+/** JSON 请求（chat/completions、tools/search、tts） */
+async function postJson(
+  cfg: DsCfg,
+  path: string,
+  body: unknown,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<Response> {
+  const url = `${cfg.baseUrl.replace(/\/+$/, '')}${path}`;
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'POST',
       headers: authHeaders(cfg, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
-      signal: timeoutSignal(opts.timeoutMs ?? cfg.timeoutMs),
+      signal: timeoutSignal(opts.timeoutMs ?? cfg.timeoutMs, opts.signal),
     });
   } catch (err) {
     throw new DsError(`请求 ${path} 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -83,15 +97,20 @@ async function postJson(cfg: DsCfg, path: string, body: unknown, opts: { timeout
 }
 
 /** multipart 请求（ocr、asr） */
-async function postForm(cfg: DsCfg, path: string, form: FormData, opts: { timeoutMs?: number } = {}): Promise<Response> {
-  const url = `${cfg.baseUrl}${path}`;
+async function postForm(
+  cfg: DsCfg,
+  path: string,
+  form: FormData,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<Response> {
+  const url = `${cfg.baseUrl.replace(/\/+$/, '')}${path}`;
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'POST',
       headers: authHeaders(cfg), // 不要手写 Content-Type，让 fetch 自己带 boundary
       body: form,
-      signal: timeoutSignal(opts.timeoutMs ?? cfg.timeoutMs),
+      signal: timeoutSignal(opts.timeoutMs ?? cfg.timeoutMs, opts.signal),
     });
   } catch (err) {
     throw new DsError(`上传 ${path} 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -209,6 +228,292 @@ export async function readUrls(opt: { cfg: DsCfg; urls: string | string[]; quest
     }
   }
   return { text: String(msg.content ?? '').trim(), pages, usage: data?.usage ?? null };
+}
+
+export interface ImageSearchRegion {
+  x_min?: number;
+  y_min?: number;
+  x_max?: number;
+  y_max?: number;
+}
+
+export type ImageSearchContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; img_url: string; img_alt: string };
+
+export interface ImageSearchResultItem {
+  image: {
+    originurl?: string;
+    image_alt: string;
+    /** 7 天有效期的免鉴权原图临时外链（不透明字符串，原样使用、不可修改） */
+    url: string | null;
+    /** 7 天有效期的免鉴权缩略图临时外链（不透明字符串，原样使用、不可修改） */
+    thumbnail_url: string | null;
+  };
+  rerank_score: number;
+  title: string;
+  url: string;
+  snippet: string;
+  summary: string;
+  content: ImageSearchContentBlock[];
+  site_name: string | null;
+  site_icon: string | null;
+  date: string | null;
+  authority: number;
+}
+
+export interface ImageSearchResponse {
+  type: 'text_to_image' | 'image_to_image';
+  results: ImageSearchResultItem[];
+}
+
+export interface ImageSearchOptions {
+  cfg: DsCfg;
+  /** 不传时自动推断：传了图片走 image_to_image，否则走 text_to_image */
+  type?: 'text_to_image' | 'image_to_image';
+  query?: string;
+  /** 本地图片路径（自动转纯 Base64，≤32 MiB，与 imageUrl / imageBase64 互斥） */
+  imagePath?: string;
+  /** 图片 HTTP/HTTPS URL（≤8192 字符且不含账密，与 imagePath / imageBase64 互斥） */
+  imageUrl?: string;
+  /** 图片纯 Base64（自动剥离意外的 data: 前缀，解码后 ≤32 MiB，与 imagePath / imageUrl 互斥） */
+  imageBase64?: string;
+  /** 仅 image_to_image 有效：相对坐标 [0, 1] 裁剪区域 */
+  region?: ImageSearchRegion | string;
+  /** 返回条数，1～50，默认 10 */
+  count?: number;
+  /** 触发搜索的用户原始问题（1～10000 字符） */
+  oriQuestion?: string;
+  /** 本地化优先 IP 地址 */
+  localization?: string;
+  /** 是否返回图文交织页面正文（默认 false） */
+  needContent?: boolean;
+  signal?: AbortSignal;
+}
+
+const IMAGE_SEARCH_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB
+const IMAGE_SEARCH_MAX_URL_LEN = 8192;
+const IMAGE_SEARCH_MAX_QUERY_CHARS = 10_000;
+
+/** 解析 region（支持对象、JSON 字符串、或 "x_min,y_min,x_max,y_max" 简写） */
+export function parseImageRegion(raw: ImageSearchRegion | string | undefined): {
+  x_min: number;
+  y_min: number;
+  x_max: number;
+  y_max: number;
+} | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  let obj: ImageSearchRegion;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return undefined;
+    if (s.startsWith('{')) {
+      try {
+        obj = JSON.parse(s) as ImageSearchRegion;
+      } catch {
+        throw new DsError('region 不是合法 JSON 对象（应为 {"x_min":0.15,"y_min":0.1,"x_max":0.85,"y_max":0.9} 或 "0.15,0.1,0.85,0.9"）');
+      }
+    } else {
+      const parts = s.split(/[,\s]+/).filter(Boolean).map(Number);
+      if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+        throw new DsError('region 简写格式需为 4 个数字：x_min,y_min,x_max,y_max（均在 [0, 1] 之间）');
+      }
+      obj = { x_min: parts[0], y_min: parts[1], x_max: parts[2], y_max: parts[3] };
+    }
+  } else if (typeof raw === 'object') {
+    obj = raw;
+  } else {
+    throw new DsError('region 参数类型无效');
+  }
+
+  const xMin = obj.x_min === undefined ? 0 : Number(obj.x_min);
+  const yMin = obj.y_min === undefined ? 0 : Number(obj.y_min);
+  const xMax = obj.x_max === undefined ? 1 : Number(obj.x_max);
+  const yMax = obj.y_max === undefined ? 1 : Number(obj.y_max);
+  for (const [k, v] of [['x_min', xMin], ['y_min', yMin], ['x_max', xMax], ['y_max', yMax]] as const) {
+    if (!Number.isFinite(v) || v < 0 || v > 1) {
+      throw new DsError(`region.${k} 必须在 [0, 1] 范围内，当前为 ${String(v)}`);
+    }
+  }
+  if (!(xMax > xMin) || !(yMax > yMin)) {
+    throw new DsError(`region 要求 x_max > x_min 且 y_max > y_min（当前 [${xMin}, ${yMin}, ${xMax}, ${yMax}]）`);
+  }
+  return { x_min: xMin, y_min: yMin, x_max: xMax, y_max: yMax };
+}
+
+function validateImageHttpUrl(raw: string): string {
+  const s = raw.trim();
+  if (s.length > IMAGE_SEARCH_MAX_URL_LEN) {
+    throw new DsError(`image.url 长度超过 ${IMAGE_SEARCH_MAX_URL_LEN} 个字符上限`);
+  }
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new DsError('image.url 不是合法的 HTTP/HTTPS URL');
+  }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
+    throw new DsError('image.url 必须是含 host 的 HTTP/HTTPS URL');
+  }
+  if (u.username || u.password) {
+    throw new DsError('image.url 不能携带用户名或密码');
+  }
+  return s;
+}
+
+function normalizeImageBase64(raw: string): string {
+  let s = raw.trim();
+  const dataPrefix = /^data:[^;,]+;base64,/i;
+  if (dataPrefix.test(s)) s = s.replace(dataPrefix, '');
+  s = s.replace(/\s+/g, '');
+  if (!s) throw new DsError('image.base64 不能为空');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(s) || s.length % 4 !== 0) {
+    throw new DsError('image.base64 必须是标准字母表的纯 Base64 字符串');
+  }
+  const decodedBytes = Buffer.byteLength(s, 'base64');
+  if (decodedBytes > IMAGE_SEARCH_MAX_BYTES) {
+    throw new DsError(`图片解码后超过 32 MiB 上限（当前 ${(decodedBytes / 1048576).toFixed(1)} MiB）`);
+  }
+  return s;
+}
+
+/**
+ * DeepSeek Search API 图片搜索（POST /v1/tools/search，2026-12-25 上线）。
+ * 支持以文搜图（text_to_image）与以图搜图（image_to_image，支持 URL / 本地文件 Base64 / 相对坐标区域裁剪）。
+ */
+export async function imageSearch(opt: ImageSearchOptions): Promise<ImageSearchResponse> {
+  const { cfg, signal } = opt;
+  const imgPath = String(opt.imagePath ?? '').trim();
+  const imgUrl = String(opt.imageUrl ?? '').trim();
+  const imgB64 = String(opt.imageBase64 ?? '').trim();
+  const providedImages = [imgPath, imgUrl, imgB64].filter(Boolean).length;
+  if (providedImages > 1) {
+    throw new DsError('imagePath / imageUrl / imageBase64 只能传其中一个（url 与 base64 互斥）');
+  }
+
+  const mode: 'text_to_image' | 'image_to_image' = opt.type
+    ?? (providedImages === 1 ? 'image_to_image' : 'text_to_image');
+
+  if (mode === 'text_to_image' && providedImages > 0) {
+    throw new DsError('text_to_image（以文搜图）不接受图片参数；要以图搜图请使用 image_to_image 或省略 type 自动推断');
+  }
+  if (mode === 'image_to_image' && providedImages === 0) {
+    throw new DsError('image_to_image（以图搜图）必须提供 imagePath、imageUrl 或 imageBase64 之一');
+  }
+
+  const region = parseImageRegion(opt.region);
+  if (mode === 'text_to_image' && region) {
+    throw new DsError('region 区域裁剪参数仅支持 image_to_image（以图搜图）');
+  }
+
+  const queryRaw = opt.query === undefined || opt.query === null ? '' : String(opt.query);
+  const queryTrimmed = queryRaw.trim();
+  if (mode === 'text_to_image') {
+    if (!queryTrimmed) throw new DsError('text_to_image（以文搜图）的 query 不能为空或全空白');
+    if ([...queryRaw].length > IMAGE_SEARCH_MAX_QUERY_CHARS) {
+      throw new DsError(`query 超过 ${IMAGE_SEARCH_MAX_QUERY_CHARS} 个字符上限`);
+    }
+  } else if (queryTrimmed) {
+    if ([...queryRaw].length > IMAGE_SEARCH_MAX_QUERY_CHARS) {
+      throw new DsError(`query 超过 ${IMAGE_SEARCH_MAX_QUERY_CHARS} 个字符上限`);
+    }
+  }
+
+  let count = 10;
+  if (opt.count !== undefined && opt.count !== null) {
+    const n = Number(opt.count);
+    if (!Number.isInteger(n) || n < 1 || n > 50) {
+      throw new DsError(`count 必须是 1～50 之间的整数（当前为 ${String(opt.count)}）`);
+    }
+    count = n;
+  }
+
+  const oriRaw = opt.oriQuestion === undefined || opt.oriQuestion === null ? '' : String(opt.oriQuestion);
+  const oriTrimmed = oriRaw.trim();
+  if (oriTrimmed && [...oriRaw].length > IMAGE_SEARCH_MAX_QUERY_CHARS) {
+    throw new DsError(`ori_question 超过 ${IMAGE_SEARCH_MAX_QUERY_CHARS} 个字符上限`);
+  }
+
+  const body: Record<string, unknown> = {
+    type: mode,
+    count,
+  };
+  if (mode === 'text_to_image' || queryTrimmed) {
+    body.query = queryRaw;
+  }
+  if (oriTrimmed) body.ori_question = oriRaw;
+  const loc = String(opt.localization ?? '').trim();
+  if (loc) body.localization = loc;
+  if (opt.needContent === true) body.need_content = true;
+
+  if (mode === 'image_to_image') {
+    const imageObj: Record<string, unknown> = {};
+    if (imgUrl) {
+      imageObj.url = validateImageHttpUrl(imgUrl);
+    } else if (imgPath) {
+      const st = statSync(imgPath);
+      if (st.size <= 0) throw new DsError(`查询图片为空文件: ${imgPath}`);
+      if (st.size > IMAGE_SEARCH_MAX_BYTES) {
+        throw new DsError(`查询图片超过 32 MiB 上限（当前 ${(st.size / 1048576).toFixed(1)} MiB）`);
+      }
+      imageObj.base64 = readFileSync(imgPath).toString('base64');
+    } else {
+      imageObj.base64 = normalizeImageBase64(imgB64);
+    }
+    if (region) imageObj.region = region;
+    body.image = imageObj;
+  }
+
+  const res = await postJson(cfg, '/v1/tools/search', body, {
+    timeoutMs: Math.max(cfg.timeoutMs || 0, 120_000),
+    signal,
+  });
+  const data = (await res.json()) as {
+    error?: { message?: string };
+    type?: string;
+    results?: Array<Record<string, unknown>>;
+  };
+  if (data?.error) {
+    throw new DsError(`图片搜索失败: ${data.error.message ?? JSON.stringify(data.error)}`);
+  }
+
+  const results: ImageSearchResultItem[] = (Array.isArray(data?.results) ? data.results : []).map((r) => {
+    const img = (r?.image && typeof r.image === 'object' ? r.image : {}) as Record<string, unknown>;
+    const rawContent = Array.isArray(r?.content) ? r.content : [];
+    const content: ImageSearchContentBlock[] = [];
+    for (const block of rawContent) {
+      if (!block || typeof block !== 'object') continue;
+      const b = block as Record<string, unknown>;
+      if (b.type === 'text') {
+        content.push({ type: 'text', text: String(b.text ?? '') });
+      } else if (b.type === 'image') {
+        content.push({ type: 'image', img_url: String(b.img_url ?? ''), img_alt: String(b.img_alt ?? '') });
+      }
+    }
+    return {
+      image: {
+        ...(typeof img.originurl === 'string' && img.originurl ? { originurl: img.originurl } : {}),
+        image_alt: String(img.image_alt ?? ''),
+        url: typeof img.url === 'string' ? img.url : null,
+        thumbnail_url: typeof img.thumbnail_url === 'string' ? img.thumbnail_url : null,
+      },
+      rerank_score: Number(r?.rerank_score ?? 0),
+      title: String(r?.title ?? ''),
+      url: String(r?.url ?? ''),
+      snippet: String(r?.snippet ?? ''),
+      summary: String(r?.summary ?? ''),
+      content,
+      site_name: typeof r?.site_name === 'string' ? r.site_name : null,
+      site_icon: typeof r?.site_icon === 'string' ? r.site_icon : null,
+      date: typeof r?.date === 'string' ? r.date : null,
+      authority: Number(r?.authority ?? -1),
+    };
+  });
+
+  return {
+    type: data?.type === 'image_to_image' ? 'image_to_image' : mode,
+    results,
+  };
 }
 
 // ══════════════════════════════════════════════════════════════════

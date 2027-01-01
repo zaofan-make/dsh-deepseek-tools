@@ -1,12 +1,13 @@
 /**
- * dsh-deepseek-tools —— DeepSeek 全家桶五件套（独立 DSH 插件）
+ * dsh-deepseek-tools —— DeepSeek 全家桶六件套（独立 DSH 插件）
  *
- * 五个工具（**注册在插件全局层 ⇒ 所有会话都能用**，不限 QQ）：
- *   ds_search   联网搜索 / 深度思考搜索 / 按图搜索
- *   ds_readurl  读网页并作答（一次最多 10 个链接）
- *   ds_ocr      识别 PDF / Word / PPT / 图片里的文字
- *   ds_asr      音频转文字（16bit PCM WAV / Ogg Opus）
- *   ds_tts      文字转语音（返回音频文件路径）
+ * 六个工具（**注册在插件全局层 ⇒ 所有会话都能用**，不限 QQ）：
+ *   ds_search        联网搜索 / 深度思考搜索 / 按图问答（服务端工具）
+ *   ds_image_search  DeepSeek Search API 图片搜索（以文搜图 / 以图搜图 / 区域裁剪，返回 7 天直连外链与摘要）
+ *   ds_readurl       读网页并作答（一次最多 10 个链接）
+ *   ds_ocr           识别 PDF / Word / PPT / 图片里的文字
+ *   ds_asr           音频转文字（16bit PCM WAV / Ogg Opus）
+ *   ds_tts           文字转语音（返回音频文件路径）
  *
  * 配置：cordis config 或【设置页】的 "deepseek-tools" 命名空间（改完即时生效）。
  * 没配 API Key 时工具仍然存在，调用会返回一句友好提示（不会报 unknown tool）。
@@ -19,11 +20,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   DsError,
   asrFile,
+  imageSearch,
   ocrFile,
   readUrls,
   ttsText,
   webSearch,
   type DsCfg,
+  type ImageSearchResponse,
 } from './api.js';
 import { EditableConfigSchema, type EditableConfig } from './config.js';
 
@@ -48,8 +51,12 @@ const ND = 'deepseek-tools';
 
 /** 把「设置页 live 值 + cordis config」合成一次调用用的配置 */
 function toCfg(live: EditableConfig): DsCfg {
+  let apiKey = String(live.apiKey ?? '').trim();
+  if (apiKey === '__FROM_ENV__') {
+    apiKey = String(process.env.DEEPSEEK_API_KEY ?? '').trim();
+  }
   return {
-    apiKey: String(live.apiKey ?? '').trim(),
+    apiKey,
     baseUrl: String(live.baseUrl ?? '').trim() || 'https://api.deepseek.com',
     model: String(live.model ?? '').trim() || 'deepseek-flash',
     timeoutMs: Number.isFinite(live.timeoutMs) && (live.timeoutMs as number) > 0 ? Number(live.timeoutMs) : 180_000,
@@ -67,12 +74,53 @@ function noKey(): { ok: false; text: string } {
   };
 }
 
-/** 把异常转成人话（区分"没 Key / HTTP 错误 / 网络错误"） */
+/** 把异常转成人话（区分"没 Key / HTTP 错误 / 网络错误"，按官方状态码补重试建议） */
 function errText(err: unknown): string {
   if (err instanceof DsError) {
-    return err.status ? `调用失败（HTTP ${err.status}）：${err.body || err.message}` : `调用失败：${err.message}`;
+    if (!err.status) return `调用失败：${err.message}`;
+    const hint = err.status === 402
+      ? '（账号余额不足，请充值后再试）'
+      : (err.status === 408 || err.status === 429 || err.status >= 500)
+        ? '（临时错误/限流/预处理繁忙，等待后可重试）'
+        : (err.status === 400 && /Content Exists Risk/i.test(err.body))
+          ? '（输入或查询图片未通过内容审核）'
+          : '';
+    return `调用失败（HTTP ${err.status}）${hint}：${err.body || err.message}`;
   }
   return `调用失败：${err instanceof Error ? err.message : String(err)}`;
+}
+
+function formatImageSearchText(r: ImageSearchResponse): string {
+  if (!r.results.length) {
+    return `图片搜索完成（${r.type}）：未找到匹配结果（本次不计费）。`;
+  }
+  const head = `图片搜索结果（${r.type}，共 ${r.results.length} 条；image.url / thumbnail_url 为 7 天有效免鉴权临时外链，请原样使用勿修改）：`;
+  const blocks = r.results.map((item, idx) => {
+    const meta = [
+      `评分 ${item.rerank_score.toFixed(2)}`,
+      item.authority >= 0 ? `权威度 ${item.authority}` : '',
+      item.site_name || '',
+      item.date || '',
+    ].filter(Boolean).join(' | ');
+    const lines = [
+      `${idx + 1}. ${item.title || '(无标题)'}${meta ? ` [${meta}]` : ''}`,
+      item.url ? `   来源页: ${item.url}` : '',
+      item.image.url ? `   原图外链(7天): ${item.image.url}` : '',
+      item.image.thumbnail_url ? `   缩略图外链(7天): ${item.image.thumbnail_url}` : '',
+      item.image.originurl && item.image.originurl !== item.image.url ? `   原始图源: ${item.image.originurl}` : '',
+      item.image.image_alt ? `   图片描述: ${item.image.image_alt}` : '',
+      (item.summary || item.snippet) ? `   摘要: ${item.summary || item.snippet}` : '',
+    ].filter(Boolean);
+    if (item.content.length) {
+      const segs = item.content.slice(0, 12).map((c) =>
+        c.type === 'text' ? c.text : `[图: ${c.img_alt || 'image'}](${c.img_url})`,
+      );
+      const joined = segs.join('\n').slice(0, 1500);
+      lines.push(`   图文正文:\n${joined}${item.content.length > 12 ? '\n   ...(已截断)' : ''}`);
+    }
+    return lines.join('\n');
+  });
+  return `${head}\n\n${blocks.join('\n\n')}`;
 }
 
 /**
@@ -237,6 +285,69 @@ export function apply(ctx: Context, config?: EditableConfig): void {
     },
   });
 
+  // ── 1b) 图片搜索（Search API /v1/tools/search）──────────────
+  const dsImageSearch = defineTool({
+    name: 'ds_image_search',
+    description:
+      'DeepSeek 官方 Search API 图片搜索（POST /v1/tools/search）：支持以文搜图（仅传 query）和以图搜图'
+      + '（传 imagePath 本地路径或 imageUrl，支持可选 query 辅助检索与 region 相对坐标 [0,1] 裁剪搜索）。'
+      + '返回匹配图片（含 7 天免鉴权直连外链 image.url / thumbnail_url）、评分、来源网页链接与摘要，可选返回图文正文。',
+    parameters: {
+      query: { type: 'string', description: '搜索词（以文搜图必填；以图搜图可选辅助检索文本，1～10000 字符）' },
+      imagePath: { type: 'string', description: '以图搜图：本机图片绝对路径（JPEG/PNG/GIF/WebP，≤32MiB，与 imageUrl 互斥）' },
+      imageUrl: { type: 'string', description: '以图搜图：图片 HTTP/HTTPS URL（≤8192 字符且不含账密，与 imagePath 互斥）' },
+      region: {
+        type: 'string',
+        description: '以图搜图可选区域裁剪，相对坐标 [0,1]：支持 JSON（{"x_min":0.15,"y_min":0.1,"x_max":0.85,"y_max":0.9}）或简写 "0.15,0.1,0.85,0.9"',
+      },
+      count: { type: 'number', description: '返回条数，1～50，默认 10' },
+      oriQuestion: { type: 'string', description: '触发搜索的用户原始问题（可选，有助于理解搜索意图）' },
+      localization: { type: 'string', description: '可选 IP 地址，用于优先返回本地化搜索结果' },
+      needContent: { type: 'boolean', description: '是否返回来源页图文交织正文，默认 false' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { ok: { type: 'boolean', required: true }, text: { type: 'string', required: true } },
+      },
+      render: (_a, v: { ok: boolean; text: string }) => [{ type: 'text' as const, text: v.text }],
+    },
+    async execute(
+      args: {
+        query?: string;
+        imagePath?: string;
+        imageUrl?: string;
+        region?: string;
+        count?: number;
+        oriQuestion?: string;
+        localization?: string;
+        needContent?: boolean;
+      },
+      exec?: { signal?: AbortSignal },
+    ) {
+      const cfg = toCfg(liveCfg());
+      if (!cfg.apiKey) return noKey();
+      try {
+        const r = await imageSearch({
+          cfg,
+          query: args.query,
+          imagePath: args.imagePath,
+          imageUrl: args.imageUrl,
+          region: args.region,
+          count: args.count,
+          oriQuestion: args.oriQuestion,
+          localization: args.localization,
+          needContent: args.needContent === true,
+          signal: exec?.signal,
+        });
+        return { ok: true, text: formatImageSearchText(r) };
+      } catch (err) {
+        return { ok: false, text: errText(err) };
+      }
+    },
+  });
+
   // ── 2) 读链接 ──────────────────────────────────────────────
   const dsReadUrl = defineTool({
     name: 'ds_readurl',
@@ -379,12 +490,12 @@ export function apply(ctx: Context, config?: EditableConfig): void {
     },
   });
 
-  for (const t of [dsSearch, dsReadUrl, dsOcr, dsAsr, dsTts]) {
+  for (const t of [dsSearch, dsImageSearch, dsReadUrl, dsOcr, dsAsr, dsTts]) {
     try {
       toolsReg.register(t);
     } catch (err) {
       logger?.warn?.(`[${ND}] 工具注册失败（${(t as { name?: string }).name}）: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  logger?.info?.(`[${ND}] 五个工具已注册到全局层（所有会话可见）：ds_search / ds_readurl / ds_ocr / ds_asr / ds_tts`);
+  logger?.info?.(`[${ND}] 六个工具已注册到全局层（所有会话可见）：ds_search / ds_image_search / ds_readurl / ds_ocr / ds_asr / ds_tts`);
 }

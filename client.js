@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
     // ⚠️ def = 主机端 schema 里的默认值。**必须有**：配置文件里没写这个键时 describe() 给的
     //   value 是 undefined，不兜默认值就会显示成空，而且一保存就会把错值写进配置。
     var FIELDS = [
-      { key: 'apiKey', label: 'API Key', hint: 'sk- 开头的 DeepSeek 开放平台 Key；留空则五个工具调用时提示"还没配 Key"', type: 'text', def: '' },
+      { key: 'apiKey', label: 'API Key', hint: 'sk- 开头的 DeepSeek 开放平台 Key（或填 __FROM_ENV__ 读取环境变量 DEEPSEEK_API_KEY）；留空则六个工具调用时提示"还没配 Key"', type: 'text', def: '' },
       { key: 'baseUrl', label: 'API 基址', hint: '一般不用改；走代理 / 私有网关时才需要', type: 'text', def: 'https://api.deepseek.com' },
       { key: 'model', label: '模型', hint: '联网搜索 / 读链接用的模型', type: 'text', def: 'deepseek-flash' },
       { key: 'timeoutMs', label: '请求超时（毫秒）', hint: '单个请求超时；OCR / TTS 内部另有更长的固定超时', type: 'number', def: 180000 },
@@ -193,7 +193,7 @@ window.__ModuleLoader__.load({
         var children = [
           h('div', { key: 'title', style: S.title }, IconSearch ? h(IconSearch, { size: 16 }) : null, 'DeepSeek 设置'),
           h('div', { key: 'sub', style: S.sub },
-            '改完点保存即时生效（不用重启）。没填 API Key 时五个工具仍然存在，只是调用会提示还没配 Key。'),
+            '改完点保存即时生效（不用重启）。没填 API Key 时六个工具仍然存在，只是调用会提示还没配 Key。'),
         ];
 
         FIELDS.forEach(function (f) {

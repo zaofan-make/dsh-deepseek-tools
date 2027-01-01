@@ -58,8 +58,8 @@ export const EditableConfigSchema = Schema.object({
   apiKey: V(Schema.string()
     .default('')
     .description(
-      'DeepSeek 开放平台 API Key（sk- 开头）。填在「插件 → dsh-deepseek-tools」这一页里，保存即生效。'
-      + '留空时五个工具仍然存在，但调用会提示还没配 Key。',
+      'DeepSeek 开放平台 API Key（sk- 开头，或填 __FROM_ENV__ 读取环境变量 DEEPSEEK_API_KEY）。'
+      + '填在「插件 → dsh-deepseek-tools」这一页里，保存即生效；留空时六个工具仍然存在，但调用会提示还没配 Key。',
     )),
   baseUrl: V(Schema.string()
     .default('https://api.deepseek.com')
